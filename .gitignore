@@ -10,3 +10,8 @@ data/
 *.tar
 node_modules/
 dist/
+
+/error.log
+/.test-output/
+/sites/bobtv/.capture/
+/sites/bobtv/.test-output/
