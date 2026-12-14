@@ -664,13 +664,45 @@ def test_check_uses_configured_ssh_port(monkeypatch):
         os.unlink(db_path)
 
 
+def test_vmiss_screenshot_reading_survives_reload():
+    client, db_path = make_client()
+    try:
+        assert client.post("/api/login", json={"username": "admin", "password": "admin-pass"}).status_code == 200
+        created = client.post("/api/servers", json={
+            "name": "RHOSPITAL-GATE", "hostname": "vmiss-test.invalid",
+            "provider": "VMISS", "login_user": "root",
+        }).json()
+        payload = {
+            "period_start": "2026-07-24", "period_end": "2026-08-23",
+            "used_gb": 20.92, "quota_gb": 1200, "source_label": "VMISS 管理画面",
+            "source_url": "https://app.vmiss.com/clientarea.php?action=productdetails",
+            "next_reset_at": "2026-08-24T08:03:17", "reset_timezone": "America/Toronto",
+        }
+        saved = client.put(f"/api/servers/{created['id']}/subscription-usage", json=payload)
+        assert saved.status_code == 200
+        fresh = client.get("/api/dashboard").json()["servers"][0]["subscription"]
+        assert fresh["used_bytes"] == 20_920_000_000
+        assert fresh["quota_bytes"] == 1_200_000_000_000
+        assert fresh["next_reset_at"] == "2026-08-24T08:03:17-04:00"
+        assert fresh["period_start"] == payload["period_start"]
+        assert fresh["period_end"] == payload["period_end"]
+        conn = connect(db_path)
+        try:
+            row = conn.execute("select used_bytes from server_subscription_usage where server_id = ?", (created["id"],)).fetchone()
+            assert row[0] == 20_920_000_000
+        finally:
+            conn.close()
+    finally:
+        os.unlink(db_path)
+
+
 def test_static_and_index_are_not_cached():
     client, db_path = make_client()
     try:
         response = client.get("/")
         assert response.status_code == 200
         assert response.headers["cache-control"] == "no-cache, no-store, must-revalidate"
-        assert "static/styles.css?v=20260821-provider-freshness2" in response.text
+        assert "static/styles.css?v=20261002-provider-save1" in response.text
         assert "static/app.js?v=20261101-idle-month1" in response.text
         assert 'id="trafficUsedGb" type="number" min="0" step="any"' in response.text
         assert 'id="trafficQuotaGb" type="number" min="0.000000001" step="any"' in response.text

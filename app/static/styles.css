@@ -98,6 +98,9 @@ label {
 }
 .stack { display: grid; gap: 16px; }
 .error { color: var(--danger); font-size: 13px; min-height: 20px; }
+#trafficError { overflow-wrap: anywhere; }
+#trafficError:empty { display: none; }
+#saveTrafficBtn { min-width: 90px; }
 
 .ops-shell {
   display: grid;

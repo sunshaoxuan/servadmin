@@ -52,6 +52,111 @@ def descriptor(node_id):
     }
 
 
+@pytest.mark.parametrize("interval", [None, 120])
+def test_successful_peer_cadence_is_local_and_honors_boundary(tmp_path, interval):
+    config = agent_config(tmp_path, 4, [descriptor(2)])
+    if interval is not None:
+        config["report_interval_seconds"] = interval
+    expected = 300 if interval is None else interval
+    calls = []
+
+    def sender(_config, target, payload):
+        calls.append(payload)
+        return {"ok": True}
+
+    assert protocol.send_once(config, now=20_000, sender=sender)[0]["ok"]
+    assert protocol.send_once(config, now=20_000 + expected - 1, sender=sender) == []
+    assert protocol.send_once(config, now=20_000 + expected, sender=sender)[0]["ok"]
+    assert len(calls) == 2
+    assert calls[0]["report_id"] != calls[1]["report_id"]
+    first = next(r for r in calls[0]["records"] if r["node_id"] == "4")
+    second = next(r for r in calls[1]["records"] if r["node_id"] == "4")
+    assert second["sequence"] > first["sequence"]
+    assert second["observed_at"] == 20_000 + expected
+    assert protocol.HEARTBEAT_FRESH_SECONDS == HEARTBEAT_FRESH_SECONDS == 300
+    assert protocol.report_interval_seconds(agent_config(tmp_path, 5, [])) == 300
+
+
+@pytest.mark.parametrize("value", [0, 59, 301, -1, True, 120.0, "120", None])
+def test_invalid_report_interval_fails_before_state_creation(tmp_path, value):
+    config = agent_config(tmp_path, 4, [])
+    config["report_interval_seconds"] = value
+    path = tmp_path / "config.json"
+    path.write_text(json.dumps(config), encoding="utf-8")
+    with pytest.raises(ValueError, match="report_interval_seconds"):
+        protocol.load_config(path)
+    with pytest.raises(ValueError, match="report_interval_seconds"):
+        protocol.send_once(config, now=20_000)
+    assert not (tmp_path / "heartbeat-4.sqlite3").exists()
+
+
+def test_load_config_defaults_and_accepts_node_interval(tmp_path):
+    config = agent_config(tmp_path, 4, [])
+    path = tmp_path / "config.json"
+    path.write_text(json.dumps(config), encoding="utf-8")
+    assert protocol.load_config(path)["report_interval_seconds"] == 300
+    config["report_interval_seconds"] = 120
+    path.write_text(json.dumps(config), encoding="utf-8")
+    assert protocol.load_config(path)["report_interval_seconds"] == 120
+
+
+def test_shorter_success_cadence_does_not_accelerate_failed_peers(tmp_path):
+    config = agent_config(tmp_path, 4, [descriptor(2), descriptor(3)])
+    config["report_interval_seconds"] = 120
+    calls = []
+
+    def sender(_config, target, _payload):
+        calls.append(target["node_id"])
+        if target["node_id"] == "3":
+            raise TimeoutError("synthetic unreachable peer")
+        return {"ok": True}
+
+    protocol.send_once(config, startup=True, now=20_000, sender=sender, rng=random.Random(1))
+    assert calls == ["3", "2"]
+    calls.clear()
+    protocol.send_once(config, now=20_120, sender=sender)
+    assert calls == ["2"]
+    calls.clear()
+    protocol.send_once(config, now=20_300, sender=sender)
+    assert sorted(calls) == ["2", "3"]
+
+
+@pytest.mark.parametrize("interval,expected_age", [(300, 321), (120, 26)])
+def test_configured_cadence_leaves_margin_for_observed_timer_spacing(tmp_path, interval, expected_age):
+    config = agent_config(tmp_path, 4, [descriptor(2)])
+    config["report_interval_seconds"] = interval
+    sent = []
+
+    def sender(_config, _target, payload):
+        sent.append(next(r for r in payload["records"] if r["node_id"] == "4"))
+        return {"ok": True}
+
+    # Measured invocation offsets, isolated to one reachable pair. No clock sleep.
+    for offset in (0, 68, 150, 214, 295):
+        protocol.send_once(config, now=20_000 + offset, sender=sender)
+    age = 20_321 - sent[-1]["observed_at"]
+    assert age == expected_age
+    assert (age < protocol.HEARTBEAT_FRESH_SECONDS) == (interval == 120)
+
+
+@pytest.mark.parametrize("interval", [300, 120])
+def test_failed_peer_backoff_cap_is_independent_of_success_interval(tmp_path, interval):
+    config = agent_config(tmp_path, 4, [descriptor(2)])
+    config["report_interval_seconds"] = interval
+
+    def sender(_config, _target, _payload):
+        raise TimeoutError("synthetic unreachable peer")
+
+    for offset in (0, 5, 15, 35, 75, 155, 315, 615):
+        assert not protocol.send_once(config, now=20_000 + offset, sender=sender)[0]["ok"]
+    conn = protocol.connect_state(config["state_path"])
+    row = conn.execute("select next_attempt_at,failure_count from outbound_status where peer_id='2'").fetchone()
+    conn.close()
+    assert row["failure_count"] == 8
+    assert row["next_attempt_at"] == 20_915
+    assert protocol.send_once(config, now=20_914, sender=sender) == []
+
+
 def heartbeat(node_id, observed_at, seen_by=None, app_score=100.0, incarnation=0, sequence=0):
     return {
         **descriptor(node_id),
@@ -868,7 +973,8 @@ def test_firewall_commands_reject_invalid_addresses_and_ports():
         raise AssertionError("invalid heartbeat port was accepted")
 
 
-def test_signed_http_registration_round_trip(tmp_path):
+@pytest.mark.parametrize("interval", [300, 120])
+def test_signed_http_registration_round_trip(tmp_path, interval):
     config_b = agent_config(tmp_path, 2, [])
     server = protocol.ThreadingHTTPServer(("127.0.0.1", 0), protocol.HeartbeatHandler)
     server.daemon_threads = True
@@ -890,6 +996,7 @@ def test_signed_http_registration_round_trip(tmp_path):
             }
         ],
     )
+    config_a["report_interval_seconds"] = interval
     try:
         first_sent_at = int(time.time())
         results = protocol.send_once(config_a, startup=True, now=first_sent_at, rng=random.Random(1))
@@ -900,7 +1007,7 @@ def test_signed_http_registration_round_trip(tmp_path):
         assert report_a["self"]["seen_by"] == ["1", "2"]
 
         refreshed = protocol.send_once(
-            config_a, now=first_sent_at + protocol.REPORT_INTERVAL_SECONDS + 1
+            config_a, now=first_sent_at + interval + 1
         )
         assert len(refreshed) == 1
         assert refreshed[0]["ok"] is True
@@ -934,9 +1041,11 @@ def test_new_node_deployment_keeps_existing_mesh_nodes_as_seeds():
     assert {row["id"] for row in mesh_rows} == {1, 2}
 
 
-def test_regular_reporting_uses_two_stable_peers_and_one_random_peer(tmp_path):
+@pytest.mark.parametrize("interval", [300, 120])
+def test_regular_reporting_uses_two_stable_peers_and_one_random_peer(tmp_path, interval):
     now = 10_000
     config = agent_config(tmp_path, 1, [descriptor(node_id) for node_id in range(2, 102)])
+    config["report_interval_seconds"] = interval
     conn = protocol.connect_state(config["state_path"])
     try:
         protocol.initialize_state(conn, config, now)
@@ -962,8 +1071,10 @@ def test_regular_reporting_uses_two_stable_peers_and_one_random_peer(tmp_path):
     assert stable_ids <= target_ids
 
 
-def test_startup_registration_attempts_are_bounded_for_large_registry(tmp_path):
+@pytest.mark.parametrize("interval", [300, 120])
+def test_startup_registration_attempts_are_bounded_for_large_registry(tmp_path, interval):
     config = agent_config(tmp_path, 1, [descriptor(node_id) for node_id in range(2, 102)])
+    config["report_interval_seconds"] = interval
     conn = protocol.connect_state(config["state_path"])
     try:
         targets = protocol.select_report_targets(
@@ -976,8 +1087,10 @@ def test_startup_registration_attempts_are_bounded_for_large_registry(tmp_path):
     assert len({item["node_id"] for item in targets}) == len(targets)
 
 
-def test_failed_target_uses_exponential_backoff(tmp_path):
+@pytest.mark.parametrize("interval", [300, 120])
+def test_failed_target_uses_exponential_backoff(tmp_path, interval):
     config = agent_config(tmp_path, 1, [descriptor(2)])
+    config["report_interval_seconds"] = interval
     calls = []
 
     def unavailable(_config, target, _payload):

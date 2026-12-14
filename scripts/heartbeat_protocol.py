@@ -62,6 +62,14 @@ def signed_headers(
     }
 
 
+def report_interval_seconds(config: dict[str, Any]) -> int:
+    """Successful-peer cadence; failed peers retain the existing retry policy."""
+    value = config.get("report_interval_seconds", REPORT_INTERVAL_SECONDS)
+    if type(value) is not int or not 60 <= value <= REPORT_INTERVAL_SECONDS:
+        raise ValueError("report_interval_seconds must be an integer between 60 and 300")
+    return value
+
+
 def load_config(path: str | Path) -> dict[str, Any]:
     data = json.loads(Path(path).read_text(encoding="utf-8"))
     if not data.get("advertise_host"):
@@ -82,6 +90,8 @@ def load_config(path: str | Path) -> dict[str, Any]:
     data.setdefault("report_time_budget_seconds", DEFAULT_REPORT_TIME_BUDGET_SECONDS)
     data.setdefault("local_status_interval_seconds", DEFAULT_LOCAL_STATUS_INTERVAL_SECONDS)
     data.setdefault("max_workers", DEFAULT_MAX_WORKERS)
+    data.setdefault("report_interval_seconds", REPORT_INTERVAL_SECONDS)
+    report_interval_seconds(data)
     return data
 
 
@@ -931,6 +941,7 @@ def select_report_targets(
     now: int,
     rng: random.Random | None = None,
 ) -> list[dict[str, Any]]:
+    interval = report_interval_seconds(config)
     initialize_state(conn, config, now)
     peers = _known_peers(conn, config)
     picker = rng or random.SystemRandom()
@@ -952,7 +963,8 @@ def select_report_targets(
     due = [
         peer
         for peer in eligible
-        if peer.get("attempted_at") is None or int(peer["attempted_at"]) <= now - REPORT_INTERVAL_SECONDS
+        if peer.get("attempted_at") is None
+        or int(peer["attempted_at"]) <= now - (interval if peer.get("ok") else REPORT_INTERVAL_SECONDS)
     ]
     if not due:
         return []
@@ -1060,6 +1072,7 @@ def send_once(
     sender: Callable[[dict[str, Any], dict[str, Any], dict[str, Any]], dict[str, Any]] = post_report,
     rng: random.Random | None = None,
 ) -> list[dict[str, Any]]:
+    interval = report_interval_seconds(config)
     current = int(now if now is not None else time.time())
     conn = connect_state(config["state_path"])
     try:
@@ -1118,7 +1131,7 @@ def send_once(
             previous_failures = int(previous["failure_count"] or 0) if previous else 0
             failure_count = 0 if ok else previous_failures + 1
             if ok:
-                next_attempt_at = current + REPORT_INTERVAL_SECONDS
+                next_attempt_at = current + interval
             else:
                 backoff = min(REPORT_INTERVAL_SECONDS, 5 * (2 ** min(failure_count - 1, 6)))
                 next_attempt_at = current + backoff

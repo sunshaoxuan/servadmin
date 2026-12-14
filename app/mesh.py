@@ -138,6 +138,14 @@ def _report_payloads(report: dict[str, Any]) -> list[dict[str, Any]]:
     return list(latest.values())
 
 
+def _payload_version(payload: dict[str, Any]) -> tuple[int, int, int, int]:
+    incarnation = int(payload.get("incarnation") or 0)
+    observed_at = int(payload.get("observed_at") or 0)
+    if incarnation > 0:
+        return (1, incarnation, int(payload.get("sequence") or 0), observed_at)
+    return (0, observed_at, 0, observed_at)
+
+
 def _latest_payload(
     target_id: str,
     reports: dict[str, dict[str, Any]],
@@ -150,17 +158,9 @@ def _latest_payload(
     ]
     if not candidates:
         return "", None
-    def version_key(item: tuple[str, dict[str, Any]]) -> tuple[int, int, int, int]:
-        payload = item[1]
-        incarnation = int(payload.get("incarnation") or 0)
-        observed_at = int(payload.get("observed_at") or 0)
-        if incarnation > 0:
-            return (1, incarnation, int(payload.get("sequence") or 0), observed_at)
-        return (0, observed_at, 0, observed_at)
-
     return max(
         candidates,
-        key=version_key,
+        key=lambda item: _payload_version(item[1]),
     )
 
 
@@ -235,6 +235,23 @@ def record_mesh_cycle(
         target_id = str(server_id)
         source_id, payload = _latest_payload(target_id, reports)
         source_report = reports.get(source_id, {})
+        current_cycle_source_id = source_id
+        retained = False
+        previous_row = conn.execute(
+            "select sampled_at, details_json from mesh_health_samples "
+            "where server_id = ? and sampled_at <= ? order by sampled_at desc limit 1",
+            (server_id, bucket),
+        ).fetchone()
+        previous_details = json.loads(previous_row["details_json"] or "{}") if previous_row else {}
+        previous_payload = previous_details.get("self") or {}
+        if previous_payload and (
+            payload is None or _payload_version(previous_payload) > _payload_version(payload)
+        ):
+            # A different random source subset can contain an older replica.
+            # Keep the version watermark, never refresh its observed timestamp.
+            payload = previous_payload
+            source_id = str(previous_details.get("source_report_server_id") or "")
+            retained = True
         observed_at = int(payload.get("observed_at") or 0) if payload else 0
         age = now - observed_at if observed_at else None
         timestamp_fresh = bool(
@@ -251,14 +268,27 @@ def record_mesh_cycle(
         active = timestamp_active and visibility_confirmed
         visibility_missing = timestamp_active and not visibility_confirmed
         sync_delayed = active and not fresh
-        app_score = payload.get("app_score") if active and payload else None
+        app_score = payload.get("app_score") if active and payload and not retained else None
         if app_score is not None:
             app_score = max(0.0, min(100.0, float(app_score)))
         network_score = 100.0 if fresh else SYNC_DELAY_SCORE if sync_delayed else 0.0
         details = {
             "source_report_server_id": int(source_id) if source_id.isdigit() else None,
             "source_report_server_ids": report_source_ids,
-            "source_report_name": (source_report.get("node") or {}).get("node_name", ""),
+            "source_report_name": (
+                previous_details.get("source_report_name", "") if retained
+                else (source_report.get("node") or {}).get("node_name", "")
+            ),
+            "current_cycle_source_report_server_id": (
+                int(current_cycle_source_id) if current_cycle_source_id.isdigit() else None
+            ),
+            "payload_retained_from_previous_cycle": retained,
+            "payload_observed_in_current_cycle": bool(payload) and not retained,
+            "payload_last_received_at": (
+                previous_details.get("payload_last_received_at", previous_row["sampled_at"])
+                if retained else now if payload else None
+            ),
+            "application_observed_in_current_cycle": bool(payload) and not retained,
             "observed_at": observed_at or None,
             "heartbeat_age_seconds": age,
             "heartbeat_fresh": fresh,
@@ -272,7 +302,10 @@ def record_mesh_cycle(
             "report_errors": failures,
             "self": payload or {},
         }
-        direct_latency = int(source_report.get("_latency_ms") or 0) if source_id == target_id else None
+        direct_latency = (
+            int(source_report.get("_latency_ms") or 0)
+            if not retained and source_id == target_id else None
+        )
         values = (
             server_id,
             bucket,

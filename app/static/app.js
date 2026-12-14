@@ -32,7 +32,10 @@ async function api(path, options = {}) {
       await restoreBrowserSession();
       return api(path, { ...options, restored: true });
     }
-    throw new Error(body.detail || `HTTP ${res.status}`);
+    const detail = Array.isArray(body.detail)
+      ? body.detail.map((item) => `${(item.loc || []).filter((part) => part !== "body").join(".")}: ${item.msg}`).join("; ")
+      : body.detail;
+    throw new Error(res.status === 401 ? "登录已过期，请重新登录后保存。" : detail || `HTTP ${res.status}`);
   }
   return res.json();
 }
@@ -949,6 +952,7 @@ function applyProviderSyncRecommendation() {
 function openTrafficForm(serverId) {
   const server = (state.dashboard?.servers || []).find((item) => item.id === serverId);
   if (!server) return;
+  $("trafficError").textContent = "";
   const item = server.subscription;
   const now = new Date();
   const monthStart = new Date(now.getFullYear(), now.getMonth(), 1);
@@ -1518,23 +1522,35 @@ $("cancelTrafficBtn").addEventListener("click", () => $("trafficDialog").close()
 
 $("trafficForm").addEventListener("submit", async (event) => {
   event.preventDefault();
+  const button = $("saveTrafficBtn");
+  if (button.disabled) return;
+  $("trafficError").textContent = "";
+  button.disabled = true;
+  button.textContent = "保存中";
   const serverId = Number($("trafficServerId").value);
-  const result = await api(`/api/servers/${serverId}/subscription-usage`, {
-    method: "PUT",
-    body: JSON.stringify({
-      period_start: $("trafficPeriodStart").value,
-      period_end: $("trafficPeriodEnd").value,
-      used_gb: Number($("trafficUsedGb").value),
-      quota_gb: Number($("trafficQuotaGb").value),
-      source_label: $("trafficSourceLabel").value.trim(),
-      source_url: $("trafficSourceUrl").value.trim() || null,
-      next_reset_at: $("trafficNextResetAt").value,
-      reset_timezone: $("trafficResetTimezone").value.trim(),
-    }),
-  });
-  state.dashboard = result.dashboard;
-  $("trafficDialog").close();
-  render();
+  try {
+    const result = await api(`/api/servers/${serverId}/subscription-usage`, {
+      method: "PUT",
+      body: JSON.stringify({
+        period_start: $("trafficPeriodStart").value,
+        period_end: $("trafficPeriodEnd").value,
+        used_gb: Number($("trafficUsedGb").value),
+        quota_gb: Number($("trafficQuotaGb").value),
+        source_label: $("trafficSourceLabel").value.trim(),
+        source_url: $("trafficSourceUrl").value.trim() || null,
+        next_reset_at: $("trafficNextResetAt").value,
+        reset_timezone: $("trafficResetTimezone").value.trim(),
+      }),
+    });
+    state.dashboard = result.dashboard;
+    $("trafficDialog").close();
+    render();
+  } catch (error) {
+    $("trafficError").textContent = `保存失败：${error.message || "请求失败，请重试。"}`;
+  } finally {
+    button.disabled = false;
+    button.textContent = "保存读数";
+  }
 });
 
 $("serverForm").addEventListener("submit", async (event) => {
